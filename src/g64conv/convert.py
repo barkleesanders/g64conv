@@ -45,6 +45,9 @@ class ConvertResult:
     segments: list[dict] = field(default_factory=list)
     # segments whose file ends inside a frame (cut short); each is also counted in frames_damaged
     truncated_segments: list[dict] = field(default_factory=list)
+    # frames written after a truncation but before the next keyframe: their reference pictures were
+    # cut off with the truncated file, so a decoder may drop them
+    frames_after_truncation_gap: int = 0
     verify: dict = field(default_factory=dict)
     status: str = ""
 
@@ -107,6 +110,8 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
     damaged_times: list[str] = []
     segs_info: list[dict] = []
     truncated: list[dict] = []
+    gap_open = False  # a truncated segment cut the stream; open until the next keyframe is written
+    after_gap = 0
     os.makedirs(out_dir, exist_ok=True)
     try:
         n_segs = len(source.segments)
@@ -181,6 +186,10 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
                 is_key = fr.keyframe_flag or any((n[0] & 0x1F) == NAL_IDR for n in nals)
                 pkt.is_keyframe = is_key
                 keyframes += int(is_key)
+                if is_key:
+                    gap_open = False
+                elif gap_open:
+                    after_gap += 1
                 out_container.mux(pkt)
                 if h264_fh:
                     h264_fh.write(data)
@@ -199,6 +208,7 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
                     damaged += 1
                     damaged_times.append(seg.frames[-1].time.isoformat())
                 truncated.append({"segment": seg_name, **tr.to_dict()})
+                gap_open = True
             segs_info.append({
                 "segment": seg_name, "frames": len(seg.frames), "version": h.startcode,
                 "start_utc": g64.filetime_to_datetime(seg_first).isoformat() if seg_first else None,
@@ -230,7 +240,8 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
         timezone_bias_minutes=tz_bias, genetec_watermark_type=wm,
         genetec_rotation_deg=rotation, ffmpeg_display_rotation_ccw=genetec_to_ffmpeg_rotation(rotation),
         rotation_messages=rotations, damaged_frame_times_utc=damaged_times[:50],
-        h264_compression_types=sorted(codec_seen), segments=segs_info, truncated_segments=truncated)
+        h264_compression_types=sorted(codec_seen), segments=segs_info, truncated_segments=truncated,
+        frames_after_truncation_gap=after_gap)
 
 
 def apply_display_rotation(path: str, degrees: int) -> None:
@@ -280,7 +291,14 @@ def verify(result: ConvertResult) -> bool:
         "codec": st.get("codec_name"), "mp4_dims": f"{st.get('width')}x{st.get('height')}",
         "mp4_rotation": rot,
     }
-    counts_ok = (frames == result.frames_written and packets == result.frames_written
+    frames_ok = frames == result.frames_written
+    gap = result.frames_after_truncation_gap
+    if not frames_ok and gap and result.frames_written - gap <= frames < result.frames_written:
+        # A truncated segment cut the stream mid-GOP: the frames written after it, up to the next
+        # keyframe, lost their reference pictures with the cut-off file and may not decode.
+        frames_ok = True
+        result.verify["undecoded_frames_attributed_to_truncation"] = result.frames_written - frames
+    counts_ok = (frames_ok and packets == result.frames_written
                  and st.get("codec_name") == "h264" and st.get("width") == result.width)
     if counts_ok and errs and result.frames_damaged:
         result.verify["decode_errors_attributed_to_source_damage"] = True

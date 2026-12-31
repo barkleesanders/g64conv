@@ -182,6 +182,7 @@ def test_trailer_cut_frame_is_written_and_flagged(tmp_path, sample_video):
 def test_truncated_middle_segment_is_named_and_later_segments_still_written(tmp_path, sample_video):
     pytest.importorskip("av")
     from g64conv.archive import discover
+    from g64conv.cli import main
     from g64conv.convert import convert_source, verify
     from g64conv.writer import write_g64x
 
@@ -209,4 +210,14 @@ def test_truncated_middle_segment_is_named_and_later_segments_still_written(tmp_
     assert r.frames_written == 20 - lost
     assert r.frames_damaged == 1
     assert r.duration_s == 1.9                       # the last segment was still converted
+    # the cut took a keyframe with it, so the next segment's frames up to the following
+    # keyframe have no reference pictures; verification attributes them to the truncation
+    assert r.frames_after_truncation_gap > 0
     assert verify(r), r.verify
+    undecoded = r.verify.get("undecoded_frames_attributed_to_truncation", 0)
+    assert 0 <= undecoded <= r.frames_after_truncation_gap
+    assert r.verify["mp4_decoded_frames"] == r.frames_written - undecoded
+
+    rc = main(["convert", str(rebuilt), "-o", str(tmp_path / "cli"), "--quiet", "--report", str(tmp_path / "r.json")])
+    assert rc == 4
+    assert json.loads((tmp_path / "r.json").read_text())[0]["status"] == "PARTIAL"
