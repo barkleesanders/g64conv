@@ -231,18 +231,75 @@ class Frame:
         return bool(self.option & OPT_KEYFRAME)
 
 
-def iter_frames(b: bytes, o: int, wm_len: int) -> Iterator[Frame]:
+@dataclass
+class Truncation:
+    """Where the frame chain stopped on a frame the file does not hold in full.
+
+    ``offset`` is the byte offset of that frame, ``needed`` how many bytes the
+    frame needs from that offset (``None`` when even its 13-byte header is cut
+    off), and ``payload_complete`` is true when only the frame's watermark or
+    trailer is missing, so the frame itself was still read."""
+    offset: int
+    file_size: int
+    filetime: int | None
+    needed: int | None
+    payload_complete: bool = False
+
+    @property
+    def bytes_missing(self) -> int | None:
+        return None if self.needed is None else self.offset + self.needed - self.file_size
+
+    @property
+    def time(self) -> datetime.datetime | None:
+        return None if self.filetime is None else filetime_to_datetime(self.filetime)
+
+    def to_dict(self) -> dict:
+        return {"offset": self.offset, "file_size": self.file_size,
+                "frame_time_utc": self.time.isoformat() if self.time else None,
+                "bytes_missing": self.bytes_missing, "frame_payload_complete": self.payload_complete}
+
+
+def _is_end_marker(chunk: bytes) -> bool:
+    """The chain ends on a FILETIME of -1 or all zeros. A file that stops inside
+    that 8-byte marker (fewer than 8 bytes left, all 0xFF or all 0x00) has lost
+    no frame, so it ends the chain the same way."""
+    return chunk == b"\xff" * len(chunk) or chunk == b"\0" * len(chunk)
+
+
+def scan_frames(b: bytes, o: int, wm_len: int) -> tuple[list[Frame], Truncation | None]:
+    """Walk the frame chain. Returns the readable frames and, if the chain
+    stopped on an incomplete frame (the file ends inside it), where that was.
+
+    A normal end marker, or a file that ends exactly on a frame boundary, is
+    not truncation."""
+    frames: list[Frame] = []
     n = len(b)
-    while o + 13 <= n:
+    while o < n:
+        head = b[o:o + 8]
+        if len(head) == 8 and (_i64(b, o) == -1 or head == b"\0" * 8):
+            return frames, None
+        if len(head) < 8 and _is_end_marker(head):
+            return frames, None
+        if o + 13 > n:
+            t = _i64(b, o) if len(head) == 8 else None
+            return frames, Truncation(o, n, t, None)
         t = _i64(b, o)
-        if t == -1 or b[o:o + 8] == b"\0" * 8:
-            return
         opt = b[o + 8]
         size = _u32(b, o + 9)
-        if size < 12 or o + 13 + size > n:
-            return
-        yield Frame(o, t, opt, o + 13, size)
-        o = o + 13 + size + wm_len + 4
+        if size < 12:
+            return frames, None  # malformed size field, not a short file: unchanged behaviour
+        whole = 13 + size + wm_len + 4
+        if o + 13 + size > n:
+            return frames, Truncation(o, n, t, whole)
+        frames.append(Frame(o, t, opt, o + 13, size))
+        if o + whole > n:
+            return frames, Truncation(o, n, t, whole, payload_complete=True)
+        o += whole
+    return frames, None
+
+
+def iter_frames(b: bytes, o: int, wm_len: int) -> Iterator[Frame]:
+    yield from scan_frames(b, o, wm_len)[0]
 
 
 def split_rtp(b: bytes, po: int, size: int) -> Iterator[tuple[int, bytes]]:
@@ -305,9 +362,16 @@ class Segment:
     header: Header
     frames: list[Frame] = field(default_factory=list)
     data: bytes = b""
+    truncation: Truncation | None = None
+
+    @property
+    def truncated(self) -> bool:
+        """True when the frame chain stopped on an incomplete frame (the file was cut short)."""
+        return self.truncation is not None
 
     @classmethod
     def parse(cls, name: str, data: bytes) -> Segment:
         h = parse_header(data)
         start = first_frame_offset(data, h.header_size)
-        return cls(name, h, list(iter_frames(data, start, h.wm_encdata_len)), data)
+        frames, trunc = scan_frames(data, start, h.wm_encdata_len)
+        return cls(name, h, frames, data, trunc)
