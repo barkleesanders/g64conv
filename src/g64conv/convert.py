@@ -43,6 +43,8 @@ class ConvertResult:
     damaged_frame_times_utc: list[str]
     h264_compression_types: list[int]
     segments: list[dict] = field(default_factory=list)
+    # segments whose file ends inside a frame (cut short); each is also counted in frames_damaged
+    truncated_segments: list[dict] = field(default_factory=list)
     verify: dict = field(default_factory=dict)
     status: str = ""
 
@@ -104,6 +106,7 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
     rotations: dict[int, int] = {}
     damaged_times: list[str] = []
     segs_info: list[dict] = []
+    truncated: list[dict] = []
     os.makedirs(out_dir, exist_ok=True)
     try:
         n_segs = len(source.segments)
@@ -115,8 +118,10 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
             tz_bias = h.tz_bias_min
             wm = h.wm_type if h.watermarked else None
             seg_first = seg_last = None
+            last_damaged = False  # whether the segment's last readable frame was already counted as damaged
             for fr in seg.frames:
                 frames_total += 1
+                last_damaged = False
                 seg_first = seg_first or fr.filetime
                 seg_last = fr.filetime
                 dp = Depacketizer()
@@ -144,6 +149,7 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
                 if dp.dropped_fragments or not nals:
                     damaged += 1
                     damaged_times.append(fr.time.isoformat())
+                    last_damaged = True
                 if not nals:
                     continue
                 for n in nals:
@@ -179,12 +185,31 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
                 if h264_fh:
                     h264_fh.write(data)
                 frames_written += 1
+            tr = seg.truncation
+            if tr is not None:
+                # The file ends inside a frame: the recording was cut short. Count the incomplete
+                # frame as source damage so the run is PARTIAL (exit 4), never a clean OK.
+                if not tr.payload_complete:
+                    frames_total += 1  # the frame exists in the archive but could not be read
+                    damaged += 1
+                    if tr.time is not None:
+                        damaged_times.append(tr.time.isoformat())
+                elif not last_damaged:
+                    # only its watermark/trailer is cut off: the frame itself was read and written
+                    damaged += 1
+                    damaged_times.append(seg.frames[-1].time.isoformat())
+                truncated.append({"segment": seg_name, **tr.to_dict()})
             segs_info.append({
                 "segment": seg_name, "frames": len(seg.frames), "version": h.startcode,
                 "start_utc": g64.filetime_to_datetime(seg_first).isoformat() if seg_first else None,
                 "end_utc": g64.filetime_to_datetime(seg_last).isoformat() if seg_last else None,
+                "truncated": tr is not None,
             })
-            log(f"   {seg_name}: {len(seg.frames)} frames")
+            if tr is None:
+                log(f"   {seg_name}: {len(seg.frames)} frames")
+            else:
+                log(f"   {seg_name}: {len(seg.frames)} frames, TRUNCATED: file ends at byte {tr.file_size} "
+                    f"inside the frame at byte {tr.offset}; frames after it are missing")
             progress(seg_i + 1, n_segs)
     finally:
         if out_container is not None:
@@ -205,7 +230,7 @@ def convert_source(source: Source, out_dir: str, *, keep_h264: bool = False,
         timezone_bias_minutes=tz_bias, genetec_watermark_type=wm,
         genetec_rotation_deg=rotation, ffmpeg_display_rotation_ccw=genetec_to_ffmpeg_rotation(rotation),
         rotation_messages=rotations, damaged_frame_times_utc=damaged_times[:50],
-        h264_compression_types=sorted(codec_seen), segments=segs_info)
+        h264_compression_types=sorted(codec_seen), segments=segs_info, truncated_segments=truncated)
 
 
 def apply_display_rotation(path: str, degrees: int) -> None:
