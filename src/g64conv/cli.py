@@ -231,17 +231,49 @@ def cmd_gui(a, out: Out) -> int:
     return serve(a.out_dir, port=a.port, open_browser=not a.no_browser, log=out.say)
 
 
+def _same_path_key(path: str) -> str:
+    """Compare output paths the way the filesystem will: resolved, and case-folded where the OS does."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _transcode_collisions(inputs: list[str], formats: list[str], out_dir: str | None) -> dict[tuple[int, str], str]:
+    """Map (input index, format) -> the earlier input that would already write that output.
+
+    Checked for the whole invocation before ffmpeg runs, so a later input never replaces an earlier
+    input's result. The same input named twice is not a collision: it rewrites its own output."""
+    from .transcode import output_path
+
+    owner: dict[str, str] = {}
+    clashes: dict[tuple[int, str], str] = {}
+    for i, inp in enumerate(inputs):
+        if not os.path.isfile(inp):
+            continue
+        src = _same_path_key(inp)
+        for fmt in dict.fromkeys(formats):
+            key = _same_path_key(output_path(inp, fmt, out_dir))
+            first = owner.setdefault(key, inp)
+            if _same_path_key(first) != src:
+                clashes[(i, fmt)] = first
+    return clashes
+
+
 def cmd_transcode(a, out: Out) -> int:
-    from .transcode import transcode
+    from .transcode import output_path, transcode
 
     worst = EXIT_OK
     report = []
-    for inp in a.inputs:
+    clashes = _transcode_collisions(a.inputs, a.format, a.out_dir)
+    for i, inp in enumerate(a.inputs):
         if not os.path.isfile(inp):
             out.status("MISSING", inp)
             worst = max(worst, EXIT_USAGE)
             continue
         for fmt in a.format:
+            if (i, fmt) in clashes:
+                out.status("FAILED", f"{inp} {fmt}: would overwrite {output_path(inp, fmt, a.out_dir)}, "
+                                     f"the {fmt} output of {clashes[(i, fmt)]}; skipped (rename the input or use another -o)")
+                worst = max(worst, EXIT_FAIL)
+                continue
             if a.dry_run:
                 out.status("DRY-RUN", f"would write {fmt} of {inp}")
                 continue
