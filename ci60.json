@@ -1,0 +1,4 @@
+{
+  "hard_limit_seconds": 60,
+  "test_command": "pytest"
+}
